@@ -11,6 +11,8 @@ class WindowsGameRecorder:
     def __init__(self, buffer_seconds=90, segment_seconds=5):
         self.buffer_seconds = buffer_seconds
         self.segment_seconds = segment_seconds
+        self.overlap_seconds = 1  # 1-second overlap for seamless audio
+        self.actual_segment_duration = segment_seconds + self.overlap_seconds  # 6 seconds total
         self.segments = deque(maxlen=buffer_seconds // segment_seconds)
         self.recording = False
         self.saving = False
