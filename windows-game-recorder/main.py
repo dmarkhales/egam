@@ -3,10 +3,11 @@ import os
 from pathlib import Path
 from PySide6.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, 
                                QWidget, QPushButton, QLabel, QListWidget, QComboBox,
-                               QMessageBox, QGroupBox, QTextEdit)
+                               QMessageBox, QGroupBox, QTextEdit, QCheckBox)
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QFont
 import keyboard
+import time
 from recorder import WindowsGameRecorder
 
 class GameRecorderGUI(QMainWindow):
@@ -16,17 +17,18 @@ class GameRecorderGUI(QMainWindow):
         self.setup_ui()
         self.setup_timer()
         self.setup_hotkey()
+        self.load_monitors()
         
     def setup_ui(self):
-        self.setWindowTitle("Windows Game Recorder")
-        self.setGeometry(100, 100, 500, 600)
+        self.setWindowTitle("Windows Game Recorder - Enhanced")
+        self.setGeometry(100, 100, 600, 800)
         
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         layout = QVBoxLayout(central_widget)
         
         # Status section
-        status_group = QGroupBox("Status")
+        status_group = QGroupBox("Recording Status")
         status_layout = QVBoxLayout(status_group)
         
         self.status_label = QLabel("Status: Stopped")
@@ -36,7 +38,55 @@ class GameRecorderGUI(QMainWindow):
         self.buffer_label = QLabel("Buffer: 0 seconds")
         status_layout.addWidget(self.buffer_label)
         
+        self.monitor_status_label = QLabel("Monitor: Not selected")
+        status_layout.addWidget(self.monitor_status_label)
+        
+        self.audio_status_label = QLabel("Audio: Checking...")
+        status_layout.addWidget(self.audio_status_label)
+        
         layout.addWidget(status_group)
+        
+        # Monitor Selection
+        monitor_group = QGroupBox("Monitor Selection")
+        monitor_layout = QVBoxLayout(monitor_group)
+        
+        monitor_select_layout = QHBoxLayout()
+        monitor_select_layout.addWidget(QLabel("Monitor:"))
+        self.monitor_combo = QComboBox()
+        self.monitor_combo.currentIndexChanged.connect(self.on_monitor_changed)
+        monitor_select_layout.addWidget(self.monitor_combo)
+        monitor_layout.addLayout(monitor_select_layout)
+        
+        layout.addWidget(monitor_group)
+        
+        # Audio Settings
+        audio_group = QGroupBox("Audio Settings")
+        audio_layout = QVBoxLayout(audio_group)
+        
+        # Microphone
+        mic_layout = QHBoxLayout()
+        self.mic_enabled = QCheckBox("Record Microphone")
+        self.mic_enabled.setChecked(True)
+        mic_layout.addWidget(self.mic_enabled)
+        self.mic_label = QLabel("Microphone (Shure MV7+)")
+        mic_layout.addWidget(self.mic_label)
+        audio_layout.addLayout(mic_layout)
+        
+        # System Audio
+        system_audio_layout = QHBoxLayout()
+        self.system_audio_enabled = QCheckBox("Record System Audio")
+        self.system_audio_enabled.setChecked(True)
+        system_audio_layout.addWidget(self.system_audio_enabled)
+        self.system_audio_label = QLabel("Detecting...")
+        system_audio_layout.addWidget(self.system_audio_label)
+        audio_layout.addLayout(system_audio_layout)
+        
+        # System audio help
+        help_label = QLabel("Note: System audio requires 'Stereo Mix' or VB-Audio Virtual Cable")
+        help_label.setStyleSheet("color: gray; font-size: 10px;")
+        audio_layout.addWidget(help_label)
+        
+        layout.addWidget(audio_group)
         
         # Control buttons
         control_group = QGroupBox("Controls")
@@ -53,16 +103,15 @@ class GameRecorderGUI(QMainWindow):
         layout.addWidget(control_group)
         
         # Settings section
-        settings_group = QGroupBox("Settings")
+        settings_group = QGroupBox("Recording Settings")
         settings_layout = QVBoxLayout(settings_group)
         
-        resolution_layout = QHBoxLayout()
-        resolution_layout.addWidget(QLabel("Resolution:"))
-        self.resolution_combo = QComboBox()
-        self.resolution_combo.addItems(["1920x1080", "1280x720", "1366x768", "2560x1440"])
-        resolution_layout.addWidget(self.resolution_combo)
-        resolution_layout.addStretch()
-        settings_layout.addLayout(resolution_layout)
+        buffer_layout = QHBoxLayout()
+        buffer_layout.addWidget(QLabel("Buffer Duration:"))
+        self.buffer_label_setting = QLabel("90 seconds")
+        buffer_layout.addWidget(self.buffer_label_setting)
+        buffer_layout.addStretch()
+        settings_layout.addLayout(buffer_layout)
         
         layout.addWidget(settings_group)
         
@@ -100,11 +149,37 @@ class GameRecorderGUI(QMainWindow):
         
         self.refresh_clips()
         
+    def load_monitors(self):
+        """Load available monitors into combo box"""
+        monitors = self.recorder.get_monitors()
+        self.monitor_combo.clear()
+        
+        for monitor in monitors:
+            self.monitor_combo.addItem(monitor['name'])
+        
+        self.log(f"Detected {len(monitors)} monitor(s)")
+        
+        # Detect system audio
+        system_audio = self.recorder.detect_system_audio_device()
+        if system_audio:
+            self.system_audio_label.setText(system_audio)
+            self.log(f"System audio device: {system_audio}")
+        else:
+            self.system_audio_label.setText("Not available - install VB-Audio Virtual Cable")
+            self.system_audio_enabled.setChecked(False)
+            self.log("No system audio device found")
+        
+    def on_monitor_changed(self, index):
+        """Handle monitor selection change"""
+        if self.recorder.set_monitor(index):
+            monitor_name = self.recorder.get_monitors()[index]['name']
+            self.log(f"Selected monitor: {monitor_name}")
+        
     def setup_timer(self):
         """Setup timer to update UI every second"""
         self.timer = QTimer()
         self.timer.timeout.connect(self.update_status)
-        self.timer.start(1000)  # Update every second
+        self.timer.start(1000)
         
     def setup_hotkey(self):
         """Setup F9 hotkey for saving clips"""
@@ -129,16 +204,40 @@ class GameRecorderGUI(QMainWindow):
             
     def save_clip(self):
         """Save current buffer as a clip"""
+        if hasattr(self, '_saving') and self._saving:
+            return
+            
+        self._saving = True
         self.log("Saving clip...")
-        output_file, message = self.recorder.save_clip()
         
-        if output_file:
-            self.log(f"Clip saved: {Path(output_file).name}")
-            self.refresh_clips()
-            QMessageBox.information(self, "Success", f"Clip saved: {Path(output_file).name}")
-        else:
-            self.log(f"Save failed: {message}")
-            QMessageBox.warning(self, "Error", message)
+        # Run save in separate thread to avoid blocking GUI
+        import threading
+        def save_thread():
+            try:
+                output_file, message = self.recorder.save_clip()
+                
+                # Update GUI from main thread
+                from PySide6.QtCore import QTimer
+                def update_gui():
+                    if output_file:
+                        self.log(f"Clip saved: {Path(output_file).name}")
+                        self.refresh_clips()
+                        QMessageBox.information(self, "Success", f"Clip saved: {Path(output_file).name}")
+                    else:
+                        self.log(f"Save failed: {message}")
+                        QMessageBox.warning(self, "Error", message)
+                    self._saving = False
+                
+                QTimer.singleShot(0, update_gui)
+                
+            except Exception as e:
+                def show_error():
+                    self.log(f"Save error: {e}")
+                    QMessageBox.warning(self, "Error", f"Save error: {e}")
+                    self._saving = False
+                QTimer.singleShot(0, show_error)
+        
+        threading.Thread(target=save_thread, daemon=True).start()
             
     def update_status(self):
         """Update status labels"""
@@ -152,6 +251,19 @@ class GameRecorderGUI(QMainWindow):
             self.status_label.setStyleSheet("color: red;")
             
         self.buffer_label.setText(f"Buffer: {info['seconds']} seconds ({info['segments']} segments)")
+        self.monitor_status_label.setText(f"Monitor: {info.get('monitor', 'Unknown')}")
+        
+        # Update audio status
+        audio_parts = []
+        if self.mic_enabled.isChecked():
+            audio_parts.append("Microphone")
+        if self.system_audio_enabled.isChecked() and info.get('system_audio') != 'Not available':
+            audio_parts.append("System Audio")
+        
+        if audio_parts:
+            self.audio_status_label.setText(f"Audio: {', '.join(audio_parts)}")
+        else:
+            self.audio_status_label.setText("Audio: Disabled")
         
     def refresh_clips(self):
         """Refresh the clips list"""
@@ -163,7 +275,7 @@ class GameRecorderGUI(QMainWindow):
     def open_clips_folder(self):
         """Open the saved clips folder"""
         clips_path = Path("saved_clips").absolute()
-        os.startfile(str(clips_path))  # Windows-specific
+        os.startfile(str(clips_path))
         
     def log(self, message):
         """Add message to log"""
