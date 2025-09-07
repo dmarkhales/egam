@@ -19,6 +19,7 @@ class WindowsGameRecorder:
         self.clips_dir.mkdir(exist_ok=True)
         
         self.recording_thread = None
+        self.segments_lock = threading.Lock()  # Thread safety
         
     def start_recording(self):
         """Start continuous recording to circular buffer"""
@@ -38,10 +39,11 @@ class WindowsGameRecorder:
             self.recording_thread.join(timeout=2)
             
         # Cleanup temp files
-        for segment in list(self.segments):
-            if Path(segment).exists():
-                Path(segment).unlink()
-        self.segments.clear()
+        with self.segments_lock:
+            for segment in list(self.segments):
+                if Path(segment).exists():
+                    Path(segment).unlink()
+            self.segments.clear()
         
     def _record_loop(self):
         """Main recording loop - creates 5-second segments"""
@@ -63,13 +65,14 @@ class WindowsGameRecorder:
             try:
                 result = subprocess.run(cmd, capture_output=True, timeout=self.segment_seconds + 2)
                 if result.returncode == 0 and segment_file.exists():
-                    self.segments.append(str(segment_file))
-                    
-                    # Remove old segments beyond buffer
-                    while len(self.segments) > self.buffer_seconds // self.segment_seconds:
-                        old_file = self.segments.popleft()
-                        if Path(old_file).exists():
-                            Path(old_file).unlink()
+                    with self.segments_lock:
+                        self.segments.append(str(segment_file))
+                        
+                        # Remove old segments beyond buffer
+                        while len(self.segments) > self.buffer_seconds // self.segment_seconds:
+                            old_file = self.segments.popleft()
+                            if Path(old_file).exists():
+                                Path(old_file).unlink()
                 else:
                     print(f"FFmpeg error: {result.stderr.decode()}")
                     
@@ -81,8 +84,12 @@ class WindowsGameRecorder:
                 
     def save_clip(self):
         """Save current buffer as a clip"""
-        if not self.segments:
-            return None, "No recorded data to save"
+        with self.segments_lock:
+            if not self.segments:
+                return None, "No recorded data to save"
+            
+            # Create a copy of segments to avoid modification during save
+            segments_copy = list(self.segments)
             
         timestamp = int(time.time())
         output_file = self.clips_dir / f"clip_{timestamp}.mp4"
@@ -90,8 +97,9 @@ class WindowsGameRecorder:
         # Create file list for FFmpeg concat
         filelist_path = self.temp_dir / "filelist.txt"
         with open(filelist_path, 'w') as f:
-            for segment in self.segments:
-                f.write(f"file '{Path(segment).absolute()}'\n")
+            for segment in segments_copy:
+                if Path(segment).exists():
+                    f.write(f"file '{Path(segment).absolute()}'\n")
         
         # Concatenate segments
         cmd = [
@@ -113,11 +121,12 @@ class WindowsGameRecorder:
             
     def get_buffer_info(self):
         """Get current buffer status"""
-        return {
-            'segments': len(self.segments),
-            'seconds': len(self.segments) * self.segment_seconds,
-            'recording': self.recording
-        }
+        with self.segments_lock:
+            return {
+                'segments': len(self.segments),
+                'seconds': len(self.segments) * self.segment_seconds,
+                'recording': self.recording
+            }
         
     def get_saved_clips(self):
         """Get list of saved clips"""

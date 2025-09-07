@@ -220,6 +220,25 @@ Ghomage Audio Solution:
 - `GameRecorder.exe` - Fully functional application
 - Core 90-second loop recording proven and stable
 
+### 2025-09-07 22:10 - CRITICAL BUG FIX: F9 Crash Issue Resolved
+**Problem:** System crashes when hitting F9 during recording
+**Root Cause:** Race condition - recording thread modifying segments while save_clip() reads them
+**Solution:** Added thread-safe locking mechanism
+
+**Changes Made:**
+- Added `self.segments_lock = threading.Lock()` for thread safety
+- Protected all segments access with `with self.segments_lock:`
+- Created segments copy in `save_clip()` to prevent modification during save
+- Added existence check for segments before writing to filelist
+
+**Technical Details:**
+- Race condition occurred when recording thread added/removed segments while F9 save was reading them
+- Lock ensures atomic operations on the segments deque
+- Copy mechanism prevents segments from changing during the save process
+- This fix maintains recording performance while ensuring crash-free F9 operation
+
+**Status:** F9 hotkey should now work reliably without crashes during recording
+
 ## 🚀 NEXT SESSION GOALS
 1. **Implement VB-Cable integration in installer**
 2. **Test complete system with system audio**
