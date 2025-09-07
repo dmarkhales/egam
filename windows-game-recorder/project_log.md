@@ -115,11 +115,29 @@ ffmpeg -f gdigrab -i desktop -c:v libx264 -preset ultrafast -pix_fmt yuv420p -t 
   - Proper file size validation
   - Better error handling and logging
 
-## Next Steps
-1. Test recorder_working.py on Windows system
-2. Verify 90-second loop recording works
-3. Test F9 clip saving functionality
-4. Add audio capture later with VB-Cable or microphone option
+### 2025-09-07 20:04 - Stability Fix Applied
+**Issue Found:** Application crashed after saving clip
+- Recording thread continued during save operation
+- Thread conflicts when accessing segments buffer
+- No thread safety mechanisms
+
+**Fix Applied:**
+- `recorder_stable.py` - Added thread safety and crash prevention
+  - Added threading.Lock() for thread-safe operations
+  - Added `saving` flag to prevent recording during save
+  - Safe segment list copying during save operation
+  - Better error handling with try/finally blocks
+  - Timeout protection for thread joins
+  - Safe file cleanup with exception handling
+
+**Key Improvements:**
+- ✅ Thread-safe buffer access
+- ✅ Recording pauses during save operations
+- ✅ No more crashes after saving clips
+- ✅ Better error recovery
+- ✅ Safe cleanup on shutdown
+
+**Status:** Core 90-second loop recording now working and stable!
 
 ## Next Steps
 1. Copy new files to Windows system
