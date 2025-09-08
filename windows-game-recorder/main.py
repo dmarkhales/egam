@@ -1,5 +1,6 @@
 import sys
 import os
+import time
 from pathlib import Path
 from PySide6.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, 
                                QWidget, QPushButton, QLabel, QListWidget, QComboBox,
@@ -43,6 +44,9 @@ class GameRecorderGUI(QMainWindow):
         
         self.audio_status_label = QLabel("Audio: Checking...")
         status_layout.addWidget(self.audio_status_label)
+        
+        self.encoding_status_label = QLabel("Encoding: Detecting...")
+        status_layout.addWidget(self.encoding_status_label)
         
         layout.addWidget(status_group)
         
@@ -203,18 +207,27 @@ class GameRecorderGUI(QMainWindow):
             self.log("Recording stopped")
             
     def save_clip(self):
-        """Save current buffer as a clip"""
-        if hasattr(self, '_saving') and self._saving:
+        """Save current buffer as a clip with auto-cycle"""
+        if self.recorder.saving:
             return
             
-        self._saving = True
-        self.log("Saving clip...")
+        self.log("Saving clip and restarting recording...")
         
-        # Run save in separate thread to avoid blocking GUI
+        # Run save with auto-cycle in separate thread
         import threading
-        def save_thread():
+        def save_and_cycle_thread():
             try:
+                # Step 1: Save the clip WHILE recording is still active
                 output_file, message = self.recorder.save_clip()
+                
+                # Step 2: Stop and restart recording for clean separation
+                was_recording = self.recorder.recording
+                if was_recording:
+                    self.recorder.stop_recording()
+                    self.log("Recording stopped after save...")
+                    time.sleep(1)  # Brief pause
+                    self.recorder.start_recording()
+                    self.log("Recording restarted")
                 
                 # Update GUI from main thread
                 from PySide6.QtCore import QTimer
@@ -226,7 +239,6 @@ class GameRecorderGUI(QMainWindow):
                     else:
                         self.log(f"Save failed: {message}")
                         QMessageBox.warning(self, "Error", message)
-                    self._saving = False
                 
                 QTimer.singleShot(0, update_gui)
                 
@@ -234,10 +246,9 @@ class GameRecorderGUI(QMainWindow):
                 def show_error():
                     self.log(f"Save error: {e}")
                     QMessageBox.warning(self, "Error", f"Save error: {e}")
-                    self._saving = False
                 QTimer.singleShot(0, show_error)
         
-        threading.Thread(target=save_thread, daemon=True).start()
+        threading.Thread(target=save_and_cycle_thread, daemon=True).start()
             
     def update_status(self):
         """Update status labels"""
@@ -252,6 +263,11 @@ class GameRecorderGUI(QMainWindow):
             
         self.buffer_label.setText(f"Buffer: {info['seconds']} seconds ({info['segments']} segments)")
         self.monitor_status_label.setText(f"Monitor: {info.get('monitor', 'Unknown')}")
+        
+        # Update encoding info
+        if hasattr(self.recorder, 'encoding_settings'):
+            encoding_info = self.recorder.encoding_settings
+            self.encoding_status_label.setText(f"Encoding: {encoding_info['name']} ({encoding_info['cpu_usage']})")
         
         # Update audio status
         audio_parts = []

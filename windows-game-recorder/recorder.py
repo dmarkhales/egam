@@ -8,14 +8,13 @@ from collections import deque
 from pathlib import Path
 
 class WindowsGameRecorder:
-    def __init__(self, buffer_seconds=90, segment_seconds=5):
+    def __init__(self, buffer_seconds=90, segment_seconds=30):
         self.buffer_seconds = buffer_seconds
         self.segment_seconds = segment_seconds
-        self.overlap_seconds = 1  # 1-second overlap for seamless audio
-        self.actual_segment_duration = segment_seconds + self.overlap_seconds  # 6 seconds total
         self.segments = deque(maxlen=buffer_seconds // segment_seconds)
         self.recording = False
         self.saving = False
+        self.last_save_time = 0  # Track when we last saved to implement "cut" feature
         
         # Get FFmpeg path
         if getattr(sys, 'frozen', False):
@@ -36,11 +35,68 @@ class WindowsGameRecorder:
         self.recording_thread = None
         self.lock = threading.Lock()
         
+        # Auto-detect optimal encoding settings based on hardware
+        self.encoding_settings = self._detect_optimal_encoding()
+        print(f"Auto-detected encoding: {self.encoding_settings['name']}")
+        
         # Audio/Video settings
         self.microphone_device = "Microphone (Shure MV7+)"
         self.system_audio_device = None  # Will be detected
         self.selected_monitor = 0  # Default to primary monitor
         self.monitors = self.detect_monitors()
+    
+    def _detect_optimal_encoding(self):
+        """Auto-detect best encoding settings based on system hardware"""
+        try:
+            # Test for NVIDIA GPU (best performance)
+            result = subprocess.run([str(self.ffmpeg_path), '-hide_banner', '-encoders'], 
+                                  capture_output=True, text=True, timeout=5,
+                                  creationflags=subprocess.CREATE_NO_WINDOW)
+            encoders = result.stdout
+            
+            # Check for hardware encoders in order of preference
+            if 'h264_nvenc' in encoders:
+                return {
+                    'name': 'NVIDIA GPU Acceleration',
+                    'video_codec': 'h264_nvenc',
+                    'preset': 'fast',
+                    'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+                    'cpu_usage': '~15%'
+                }
+            elif 'h264_amf' in encoders:
+                return {
+                    'name': 'AMD GPU Acceleration', 
+                    'video_codec': 'h264_amf',
+                    'preset': 'balanced',
+                    'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+                    'cpu_usage': '~20%'
+                }
+            elif 'h264_qsv' in encoders:
+                return {
+                    'name': 'Intel GPU Acceleration',
+                    'video_codec': 'h264_qsv',
+                    'preset': 'balanced', 
+                    'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+                    'cpu_usage': '~25%'
+                }
+            else:
+                # Fallback to optimized CPU encoding
+                return {
+                    'name': 'Optimized CPU Encoding',
+                    'video_codec': 'libx264',
+                    'preset': 'ultrafast',
+                    'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+                    'cpu_usage': '~30%'
+                }
+        except:
+            # Safe fallback
+            return {
+                'name': 'Safe CPU Encoding',
+                'video_codec': 'libx264', 
+                'preset': 'ultrafast',
+                'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+                'cpu_usage': '~40%'
+            }
         
     def detect_monitors(self):
         """Detect available monitors"""
@@ -145,6 +201,17 @@ Add-Type -AssemblyName System.Windows.Forms
         if self.recording:
             return False
         
+        # Clear old segments for fresh recording session
+        with self.lock:
+            # Clean up old segment files
+            for segment_path in self.segments:
+                try:
+                    Path(segment_path).unlink()
+                except:
+                    pass
+            self.segments.clear()
+            print("DEBUG: Cleared old segments for fresh recording session")
+        
         # Detect system audio if not set
         if not self.system_audio_device:
             self.system_audio_device = self.detect_system_audio_device()
@@ -172,12 +239,8 @@ Add-Type -AssemblyName System.Windows.Forms
             self.segments.clear()
         
     def _record_loop(self):
-        """Main recording loop - creates 5-second segments"""
+        """Main recording loop - creates 30-second segments"""
         while self.recording:
-            if self.saving:
-                time.sleep(0.5)
-                continue
-                
             timestamp = int(time.time())
             segment_file = self.temp_dir / f"segment_{timestamp}.mp4"
             
@@ -241,52 +304,81 @@ Add-Type -AssemblyName System.Windows.Forms
                 time.sleep(1)
                 
     def save_clip(self):
-        """Save current buffer as a clip"""
+        """Save current buffer as a clip (while recording is active)"""
+        print(f"DEBUG: save_clip called, saving={self.saving}")
         try:
             if self.saving:
+                print("DEBUG: Already saving, returning")
                 return None, "Already saving a clip, please wait"
                 
             with self.lock:
                 if not self.segments:
+                    print("DEBUG: No segments to save")
                     return None, "No recorded data to save"
                 
-                segments_to_save = list(self.segments)
+                # Copy segments to temp files for processing while recording continues
+                segments_to_save = []
+                timestamp = int(time.time())
+                
+                for i, segment_path in enumerate(self.segments):
+                    if Path(segment_path).exists():
+                        # Copy to temp file so recording can continue
+                        temp_copy = self.temp_dir / f"save_{timestamp}_{i}.mp4"
+                        import shutil
+                        shutil.copy2(segment_path, temp_copy)
+                        segments_to_save.append(str(temp_copy))
+                
+                print(f"DEBUG: Copied {len(segments_to_save)} segments for saving")
             
             self.saving = True
+            print("DEBUG: Set saving=True")
             
-            timestamp = int(time.time())
             output_file = self.clips_dir / f"clip_{timestamp}.mp4"
             
-            # Create file list for FFmpeg concat
-            filelist_path = self.temp_dir / "filelist.txt"
-            with open(filelist_path, 'w') as f:
-                for segment in segments_to_save:
-                    if Path(segment).exists():
-                        f.write(f"file '{Path(segment).absolute()}'\n")
+            # Use auto-detected optimal encoding settings
+            segment_count = len(segments_to_save)
+            cmd = [str(self.ffmpeg_path), '-y', '-loglevel', 'error']
             
-            # Concatenate segments
-            cmd = [
-                str(self.ffmpeg_path), '-y', '-loglevel', 'error',
-                '-f', 'concat', '-safe', '0',
-                '-i', str(filelist_path),
-                '-c', 'copy',
+            # Add all input files
+            for segment in segments_to_save:
+                cmd.extend(['-i', str(Path(segment).absolute())])
+            
+            cmd.extend([
+                '-filter_complex', f'concat=n={segment_count}:v=1:a=1[outv][outa]',
+                '-map', '[outv]', '-map', '[outa]',
+                '-c:v', self.encoding_settings['video_codec'],
+                '-preset', self.encoding_settings['preset'],
+                '-crf', '23',
+                '-c:a', 'aac', '-b:a', '128k',
                 str(output_file)
-            ]
+            ])
             
-            result = subprocess.run(cmd, capture_output=True, timeout=30,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
+            print(f"DEBUG: Using {self.encoding_settings['name']} (Expected CPU: {self.encoding_settings['cpu_usage']})")
+            result = subprocess.run(cmd, capture_output=True, timeout=60,
+                                   creationflags=subprocess.CREATE_NO_WINDOW | self.encoding_settings['priority'])
+            print(f"DEBUG: FFmpeg result: {result.returncode}")
+            
+            # Clean up temp files
+            for temp_file in segments_to_save:
+                try:
+                    Path(temp_file).unlink()
+                except:
+                    pass
+            
             if result.returncode == 0 and output_file.exists():
+                print("DEBUG: Save successful")
                 return str(output_file), "Clip saved successfully"
             else:
+                print(f"DEBUG: Save failed: {result.stderr.decode()}")
                 return None, f"Save failed: {result.stderr.decode()}"
                 
         except Exception as e:
-            print(f"SAVE_CLIP ERROR: {e}")
+            print(f"DEBUG: Exception in save_clip: {e}")
             import traceback
             traceback.print_exc()
             return None, f"Save error: {e}"
         finally:
-            self.saving = False
+            print("DEBUG: Setting saving=False")
             self.saving = False
             
     def get_buffer_info(self):
