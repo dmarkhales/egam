@@ -1,406 +1,433 @@
 import subprocess
 import threading
 import time
-import os
-import sys
-import re
-from collections import deque
 from pathlib import Path
+from collections import deque
+import json
+import os
 
 class WindowsGameRecorder:
-    def __init__(self, buffer_seconds=90, segment_seconds=30):
-        self.buffer_seconds = buffer_seconds
-        self.segment_seconds = segment_seconds
-        self.segments = deque(maxlen=buffer_seconds // segment_seconds)
+    def __init__(self, buffer_seconds=90):
+        # Continuous cyclical recording system
+        self.buffer_seconds = buffer_seconds  # 90-second cyclical buffer
+        self.current_file = None  # Current recording file path
+        self.previous_file = None  # Previous completed file path
+        self.recording_start_time = 0  # When current recording started
+        self.current_process = None  # Current FFmpeg process
+        
         self.recording = False
         self.saving = False
-        self.last_save_time = 0  # Track when we last saved to implement "cut" feature
+        self.save_requested = False  # New flag for save requests
+        self.lock = threading.Lock()
         
         # Get FFmpeg path
-        if getattr(sys, 'frozen', False):
-            # Running as PyInstaller exe
-            self.exe_dir = Path(sys.executable).parent
-        else:
-            # Running as script
-            self.exe_dir = Path(__file__).parent
-            
-        self.ffmpeg_path = self.exe_dir / "ffmpeg" / "bin" / "ffmpeg.exe"
+        self.ffmpeg_path = self._find_ffmpeg()
+        if not self.ffmpeg_path:
+            raise RuntimeError("FFmpeg not found")
         
-        # Create directories
-        self.temp_dir = Path("temp_segments")
-        self.clips_dir = Path("saved_clips")
+        # Setup directories
+        self.base_dir = Path.cwd()
+        self.temp_dir = self.base_dir / "temp_segments"
+        self.clips_dir = self.base_dir / "saved_clips"
         self.temp_dir.mkdir(exist_ok=True)
         self.clips_dir.mkdir(exist_ok=True)
         
-        self.recording_thread = None
-        self.lock = threading.Lock()
-        
-        # Auto-detect optimal encoding settings based on hardware
+        # Auto-detect optimal encoding settings
         self.encoding_settings = self._detect_optimal_encoding()
         print(f"Auto-detected encoding: {self.encoding_settings['name']}")
         
-        # Audio/Video settings
-        self.microphone_device = "Microphone (Shure MV7+)"
-        self.system_audio_device = None  # Will be detected
-        self.selected_monitor = 0  # Default to primary monitor
-        self.monitors = self.detect_monitors()
+        # Monitor selection
+        self.monitors = self._get_monitors()
+        self.selected_monitor = 0
+        
+        # Audio device detection
+        self.audio_device = self._detect_audio_device()
+        if not self.audio_device:
+            print("No system audio device found - install VB-Audio Virtual Cable for system audio capture")
+    
+    def _find_ffmpeg(self):
+        """Find FFmpeg executable"""
+        # Check local ffmpeg folder first
+        local_ffmpeg = Path.cwd() / "ffmpeg" / "bin" / "ffmpeg.exe"
+        if local_ffmpeg.exists():
+            return str(local_ffmpeg)
+        
+        # Check system PATH
+        try:
+            result = subprocess.run(["where", "ffmpeg"], capture_output=True, text=True, shell=True)
+            if result.returncode == 0:
+                return result.stdout.strip().split('\n')[0]
+        except:
+            pass
+        
+        return None
     
     def _detect_optimal_encoding(self):
-        """Auto-detect best encoding settings based on system hardware"""
-        try:
-            # Test for NVIDIA GPU (best performance)
-            result = subprocess.run([str(self.ffmpeg_path), '-hide_banner', '-encoders'], 
-                                  capture_output=True, text=True, timeout=5,
-                                  creationflags=subprocess.CREATE_NO_WINDOW)
-            encoders = result.stdout
-            
-            # Check for hardware encoders in order of preference
-            if 'h264_nvenc' in encoders:
-                return {
-                    'name': 'NVIDIA GPU Acceleration',
-                    'video_codec': 'h264_nvenc',
-                    'preset': 'fast',
-                    'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-                    'cpu_usage': '~15%'
-                }
-            elif 'h264_amf' in encoders:
-                return {
-                    'name': 'AMD GPU Acceleration', 
-                    'video_codec': 'h264_amf',
-                    'preset': 'balanced',
-                    'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-                    'cpu_usage': '~20%'
-                }
-            elif 'h264_qsv' in encoders:
-                return {
-                    'name': 'Intel GPU Acceleration',
-                    'video_codec': 'h264_qsv',
-                    'preset': 'balanced', 
-                    'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-                    'cpu_usage': '~25%'
-                }
-            else:
-                # Fallback to optimized CPU encoding
-                return {
-                    'name': 'Optimized CPU Encoding',
-                    'video_codec': 'libx264',
-                    'preset': 'ultrafast',
-                    'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-                    'cpu_usage': '~30%'
-                }
-        except:
-            # Safe fallback
-            return {
-                'name': 'Safe CPU Encoding',
-                'video_codec': 'libx264', 
+        """Auto-detect best encoding settings for the system"""
+        encoders = [
+            {
+                'name': 'NVIDIA GPU Acceleration',
+                'video_codec': 'h264_nvenc',
+                'preset': 'fast',
+                'cpu_usage': '~15%',
+                'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS
+            },
+            {
+                'name': 'AMD GPU Acceleration', 
+                'video_codec': 'h264_amf',
+                'preset': 'balanced',
+                'cpu_usage': '~20%',
+                'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS
+            },
+            {
+                'name': 'Intel GPU Acceleration',
+                'video_codec': 'h264_qsv',
+                'preset': 'balanced', 
+                'cpu_usage': '~25%',
+                'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS
+            },
+            {
+                'name': 'CPU Encoding (Fallback)',
+                'video_codec': 'libx264',
                 'preset': 'ultrafast',
-                'priority': subprocess.BELOW_NORMAL_PRIORITY_CLASS,
-                'cpu_usage': '~40%'
+                'cpu_usage': '~60%',
+                'priority': subprocess.IDLE_PRIORITY_CLASS
             }
+        ]
         
-    def detect_monitors(self):
-        """Detect available monitors"""
-        try:
-            # Use PowerShell to get monitor info
-            ps_command = """
-Add-Type -AssemblyName System.Windows.Forms
-[System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
-    [PSCustomObject]@{
-        DeviceName = $_.DeviceName
-        Bounds = "$($_.Bounds.X),$($_.Bounds.Y),$($_.Bounds.Width),$($_.Bounds.Height)"
-        Primary = $_.Primary
-        WorkingArea = "$($_.WorkingArea.X),$($_.WorkingArea.Y),$($_.WorkingArea.Width),$($_.WorkingArea.Height)"
-    }
-} | ConvertTo-Json
-"""
-            
-            result = subprocess.run(['powershell', '-Command', ps_command], 
-                                  capture_output=True, text=True, timeout=10)
-            
-            if result.returncode == 0 and result.stdout.strip():
-                import json
-                monitors_data = json.loads(result.stdout)
-                
-                # Handle single monitor case
-                if isinstance(monitors_data, dict):
-                    monitors_data = [monitors_data]
-                
-                monitors = []
-                for i, monitor in enumerate(monitors_data):
-                    bounds = monitor['Bounds'].split(',')
-                    x, y, width, height = map(int, bounds)
-                    
-                    monitor_info = {
-                        'index': i,
-                        'name': f"Monitor {i+1} ({width}x{height})",
-                        'x': x, 'y': y, 'width': width, 'height': height,
-                        'primary': monitor.get('Primary', False)
-                    }
-                    
-                    if monitor_info['primary']:
-                        monitor_info['name'] += " [Primary]"
-                    
-                    monitors.append(monitor_info)
-                
-                return monitors
-                
-        except Exception as e:
-            print(f"Monitor detection failed: {e}")
+        for encoder in encoders:
+            if self._test_encoder(encoder['video_codec']):
+                return encoder
         
-        # Fallback
-        return [{'index': 0, 'name': 'Primary Monitor', 'x': 0, 'y': 0, 'width': 1920, 'height': 1080, 'primary': True}]
+        # Fallback to CPU encoding
+        return encoders[-1]
     
-    def detect_system_audio_device(self):
-        """Try to find system audio capture device"""
+    def _test_encoder(self, codec):
+        """Test if encoder is available"""
         try:
-            # List audio devices
-            cmd = [str(self.ffmpeg_path), '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy']
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10, 
+            cmd = [str(self.ffmpeg_path), '-f', 'lavfi', '-i', 'testsrc=duration=1:size=320x240:rate=1', 
+                   '-c:v', codec, '-f', 'null', '-']
+            result = subprocess.run(cmd, capture_output=True, timeout=10,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+            return result.returncode == 0
+        except:
+            return False
+    
+    def _get_monitors(self):
+        """Get available monitors"""
+        monitors = [
+            {'name': 'All Monitors (Desktop)', 'input': 'desktop'},
+            {'name': 'Primary Monitor', 'input': 'desktop'},
+            {'name': 'Monitor 1', 'input': 'desktop'},
+            {'name': 'Monitor 2', 'input': 'desktop'}
+        ]
+        return monitors
+    
+    def _detect_audio_device(self):
+        """Detect system audio device"""
+        try:
+            cmd = [str(self.ffmpeg_path), '-f', 'dshow', '-list_devices', 'true', '-i', 'dummy']
+            result = subprocess.run(cmd, capture_output=True, text=True,
                                    creationflags=subprocess.CREATE_NO_WINDOW)
             
-            lines = result.stderr.split('\n')
-            audio_devices = []
-            
-            for line in lines:
-                if '"' in line and 'audio' in line.lower():
-                    match = re.search(r'"([^"]*)"', line)
-                    if match:
-                        device_name = match.group(1)
-                        audio_devices.append(device_name)
-            
-            # Look for system audio devices
-            system_audio_keywords = ['stereo mix', 'what u hear', 'wave out', 'speakers', 'headphones']
-            
-            for device in audio_devices:
-                device_lower = device.lower()
-                for keyword in system_audio_keywords:
-                    if keyword in device_lower and 'microphone' not in device_lower:
-                        print(f"Found system audio device: {device}")
-                        return device
-            
-            print("No system audio device found - install VB-Audio Virtual Cable for system audio capture")
+            for line in result.stderr.split('\n'):
+                if 'CABLE Output' in line or 'Stereo Mix' in line or 'What U Hear' in line:
+                    # Extract device name
+                    if '"' in line:
+                        return line.split('"')[1]
             return None
-            
-        except Exception as e:
-            print(f"System audio detection failed: {e}")
+        except:
             return None
     
+    def _get_optimal_resolution(self):
+        """Auto-detect screen resolution and return scaling filter if needed"""
+        try:
+            import re
+            cmd = [str(self.ffmpeg_path), '-f', 'gdigrab', '-i', 'desktop', '-t', '0.1', '-f', 'null', '-']
+            result = subprocess.run(cmd, capture_output=True, text=True, 
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+            
+            # Extract resolution from FFmpeg output
+            match = re.search(r'(\d+)x(\d+)', result.stderr)
+            if match:
+                width, height = int(match.group(1)), int(match.group(2))
+                print(f"DEBUG: Detected screen resolution: {width}x{height}")
+                
+                # Scale down if width exceeds NVIDIA limit (4096) - force CPU encoding
+                if width > 4096:
+                    scale_factor = 4096 / width
+                    new_width = 4096
+                    new_height = int(height * scale_factor)
+                    # Ensure even numbers for encoding
+                    new_height = new_height - (new_height % 2)
+                    scale_filter = f"scale={new_width}:{new_height}"
+                    print(f"DEBUG: Large resolution detected - switching to CPU encoding for compatibility")
+                    # Override encoding settings for large resolutions
+                    self.encoding_settings = {
+                        'name': 'CPU Encoding (Large Resolution)',
+                        'video_codec': 'libx264',
+                        'preset': 'ultrafast',
+                        'cpu_usage': '~60%',
+                        'priority': subprocess.IDLE_PRIORITY_CLASS
+                    }
+                    return scale_filter
+            
+            return None  # No scaling needed
+        except Exception as e:
+            print(f"DEBUG: Resolution detection failed: {e}")
+            return None
+    
+    def start_recording(self, clear_buffer=False):
+        """Start continuous cyclical recording"""
+        if self.recording:
+            return True
+        
+        if clear_buffer:
+            print("DEBUG: Cleared old files for fresh recording session")
+            # Clean up old files
+            if self.current_file and Path(self.current_file).exists():
+                Path(self.current_file).unlink()
+            if self.previous_file and Path(self.previous_file).exists():
+                Path(self.previous_file).unlink()
+            self.current_file = None
+            self.previous_file = None
+        
+        self.recording = True
+        self.recording_thread = threading.Thread(target=self._continuous_record_loop, daemon=True)
+        self.recording_thread.start()
+        return True
+    
+    def stop_recording(self):
+        """Stop continuous recording"""
+        self.recording = False
+        
+        # Stop current process
+        if self.current_process:
+            try:
+                self.current_process.terminate()
+                self.current_process.wait(timeout=3)
+            except:
+                try:
+                    self.current_process.kill()
+                except:
+                    pass
+            self.current_process = None
+        
+        # Wait for thread to finish
+        if hasattr(self, 'recording_thread'):
+            self.recording_thread.join(timeout=5)
+    
+    def _continuous_record_loop(self):
+        """Main continuous recording loop - 90-second cycles"""
+        while self.recording:
+            try:
+                # Start new 90-second recording
+                timestamp = int(time.time())
+                current_file = self.temp_dir / f"buffer_{timestamp}.mp4"
+                
+                # Build FFmpeg command for 90-second recording
+                cmd = [str(self.ffmpeg_path), '-y', '-f', 'gdigrab', '-framerate', '30']
+                
+                # Monitor selection - always use desktop for now
+                cmd.extend(['-i', 'desktop'])
+                
+                # Audio input
+                if self.audio_device:
+                    cmd.extend(['-f', 'dshow', '-i', f'audio="{self.audio_device}"'])
+                
+                # Video filters (scaling if needed)
+                scale_filter = self._get_optimal_resolution()
+                if scale_filter:
+                    cmd.extend(['-vf', scale_filter])
+                
+                # Video encoding settings
+                cmd.extend([
+                    '-c:v', self.encoding_settings['video_codec'],
+                    '-preset', self.encoding_settings['preset'],
+                    '-crf', '18',  # Back to CRF but higher quality
+                    '-t', str(self.buffer_seconds),  # Record for exactly 90 seconds
+                ])
+                
+                # Audio encoding
+                if self.audio_device:
+                    cmd.extend(['-c:a', 'aac', '-b:a', '128k'])
+                else:
+                    cmd.extend(['-an'])  # No audio
+                
+                cmd.append(str(current_file))
+                
+                print(f"DEBUG: Starting 90-second recording cycle: {current_file.name}")
+                print(f"DEBUG: FFmpeg command: {' '.join(cmd)}")
+                self.recording_start_time = time.time()
+                
+                # Start recording process
+                with self.lock:
+                    self.current_process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                                           creationflags=subprocess.CREATE_NO_WINDOW | self.encoding_settings['priority'])
+                    self.current_file = str(current_file)
+                
+                # Wait for recording to complete OR save request
+                while self.current_process and self.current_process.poll() is None:
+                    if self.save_requested:
+                        print("DEBUG: Save requested - stopping recording status first...")
+                        # Stop recording status BEFORE graceful shutdown
+                        was_recording = self.recording
+                        self.recording = False
+                        self.saving = True
+                        
+                        print("DEBUG: Now attempting graceful shutdown...")
+                        try:
+                            # Send SIGINT (Ctrl+C) for graceful shutdown
+                            import signal
+                            self.current_process.send_signal(signal.CTRL_C_EVENT)
+                            # Wait for graceful shutdown
+                            self.current_process.wait(timeout=10)
+                            print("DEBUG: Graceful shutdown successful!")
+                        except (subprocess.TimeoutExpired, OSError):
+                            print("DEBUG: Graceful shutdown failed, using terminate...")
+                            self.current_process.terminate()
+                            self.current_process.wait(timeout=5)
+                        break
+                    time.sleep(1)
+                
+                with self.lock:
+                    if self.current_process:
+                        result = self.current_process.communicate()
+                        self.current_process = None
+                
+                # Handle save request
+                if self.save_requested:
+                    self._handle_save_request(current_file)
+                    self.save_requested = False
+                    # Restore recording status and continue
+                    self.recording = True
+                    self.saving = False
+                    continue  # Start new recording cycle
+                
+                # Check if recording completed successfully
+                if current_file.exists() and current_file.stat().st_size > 1000:
+                    print(f"DEBUG: Completed 90-second cycle: {current_file.name}")
+                    
+                    # Move current to previous, set new current
+                    if self.previous_file and Path(self.previous_file).exists():
+                        Path(self.previous_file).unlink()  # Delete old previous file
+                    
+                    self.previous_file = self.current_file
+                    self.current_file = None
+                else:
+                    print(f"DEBUG: Recording cycle failed or interrupted")
+                    if result[1]:  # stderr output
+                        stderr_output = result[1].decode()
+                        print(f"DEBUG: FFmpeg stderr: {stderr_output}")
+                    if current_file.exists():
+                        print(f"DEBUG: File size: {current_file.stat().st_size} bytes")
+                        current_file.unlink()
+                
+            except Exception as e:
+                print(f"DEBUG: Recording loop error: {e}")
+                time.sleep(1)
+    
+    def save_clip(self):
+        """Request save - signal the recording loop to handle it"""
+        print(f"DEBUG: save_clip called, saving={self.saving}")
+        
+        if self.saving or self.save_requested:
+            print("DEBUG: Save already in progress")
+            return None, "Save already in progress"
+        
+        if not self.recording:
+            print("DEBUG: Not recording")
+            return None, "Not currently recording"
+        
+        print("DEBUG: Requesting save from recording loop...")
+        self.save_requested = True
+        return "pending", "Save requested - will complete when current recording finishes"
+    
+    def _handle_save_request(self, current_file):
+        """Handle save request from recording loop"""
+        try:
+            print("DEBUG: Handling save request...")
+            
+            # Wait for file to be fully written
+            import time
+            time.sleep(2)
+            
+            if Path(current_file).exists():
+                file_size = Path(current_file).stat().st_size
+                print(f"DEBUG: File size: {file_size} bytes")
+                
+                if file_size > 100000:  # At least 100KB
+                    timestamp = int(time.time())
+                    output_file = self.clips_dir / f"clip_{timestamp}.mp4"
+                    
+                    print(f"DEBUG: Copying {current_file} to {output_file}")
+                    import shutil
+                    shutil.copy2(current_file, output_file)
+                    
+                    # Clean up temp file
+                    Path(current_file).unlink()
+                    
+                    if output_file.exists():
+                        final_size = output_file.stat().st_size
+                        print(f"DEBUG: Save successful, file size: {final_size} bytes")
+                    else:
+                        print("DEBUG: Copy failed")
+                else:
+                    print("DEBUG: File too small to save")
+            else:
+                print("DEBUG: File doesn't exist")
+                
+        except Exception as e:
+            print(f"DEBUG: Exception in _handle_save_request: {e}")
+    
+    def get_monitors(self):
+        """Get list of available monitors"""
+        return self.monitors
+    
     def set_monitor(self, monitor_index):
-        """Set which monitor to record"""
+        """Set the monitor to record from"""
         if 0 <= monitor_index < len(self.monitors):
             self.selected_monitor = monitor_index
             return True
         return False
     
-    def set_system_audio_device(self, device_name):
-        """Set system audio device"""
-        self.system_audio_device = device_name
-    
-    def start_recording(self):
-        """Start continuous recording to circular buffer"""
-        if self.recording:
-            return False
-        
-        # Clear old segments for fresh recording session
-        with self.lock:
-            # Clean up old segment files
-            for segment_path in self.segments:
-                try:
-                    Path(segment_path).unlink()
-                except:
-                    pass
-            self.segments.clear()
-            print("DEBUG: Cleared old segments for fresh recording session")
-        
-        # Detect system audio if not set
-        if not self.system_audio_device:
-            self.system_audio_device = self.detect_system_audio_device()
-            
-        self.recording = True
-        self.recording_thread = threading.Thread(target=self._record_loop)
-        self.recording_thread.daemon = True
-        self.recording_thread.start()
-        return True
-        
-    def stop_recording(self):
-        """Stop recording and cleanup temp files"""
-        self.recording = False
-        if self.recording_thread:
-            self.recording_thread.join(timeout=3)
-            
-        # Cleanup temp files
-        with self.lock:
-            for segment in list(self.segments):
-                if Path(segment).exists():
-                    try:
-                        Path(segment).unlink()
-                    except:
-                        pass
-            self.segments.clear()
-        
-    def _record_loop(self):
-        """Main recording loop - creates 30-second segments"""
-        while self.recording:
-            timestamp = int(time.time())
-            segment_file = self.temp_dir / f"segment_{timestamp}.mp4"
-            
-            # Get selected monitor info
-            monitor = self.monitors[self.selected_monitor]
-            
-            # Build FFmpeg command for specific monitor
-            cmd = [
-                str(self.ffmpeg_path), '-y', '-loglevel', 'error',
-                '-f', 'gdigrab',
-                '-offset_x', str(monitor['x']),
-                '-offset_y', str(monitor['y']),
-                '-video_size', f"{monitor['width']}x{monitor['height']}",
-                '-i', 'desktop'
-            ]
-            
-            # Add microphone input
-            cmd.extend(['-f', 'dshow', '-i', f'audio={self.microphone_device}'])
-            
-            # Add system audio if available
-            if self.system_audio_device:
-                cmd.extend(['-f', 'dshow', '-i', f'audio={self.system_audio_device}'])
-                # Mix both audio sources
-                cmd.extend(['-filter_complex', '[1:a][2:a]amix=inputs=2[a]', '-map', '0:v', '-map', '[a]'])
-            else:
-                # Just microphone
-                cmd.extend(['-map', '0:v', '-map', '1:a'])
-            
-            # Video/audio encoding
-            cmd.extend([
-                '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
-                '-c:a', 'aac', '-ac', '2',
-                '-t', str(self.segment_seconds),
-                str(segment_file)
-            ])
-            
-            try:
-                result = subprocess.run(cmd, capture_output=True, timeout=self.segment_seconds + 3,
-                                       creationflags=subprocess.CREATE_NO_WINDOW)
-                if result.returncode == 0 and segment_file.exists() and segment_file.stat().st_size > 1000:
-                    with self.lock:
-                        self.segments.append(str(segment_file))
-                        print(f"Recorded segment: {segment_file.name} (Monitor {self.selected_monitor + 1})")
-                        
-                        # Remove old segments beyond buffer
-                        while len(self.segments) > self.buffer_seconds // self.segment_seconds:
-                            old_file = self.segments.popleft()
-                            if Path(old_file).exists():
-                                try:
-                                    Path(old_file).unlink()
-                                except:
-                                    pass
-                else:
-                    error_msg = result.stderr.decode() if result.stderr else "Unknown error"
-                    print(f"FFmpeg error: {error_msg}")
-                    
-            except subprocess.TimeoutExpired:
-                print("Recording segment timeout")
-            except Exception as e:
-                print(f"Recording error: {e}")
-                time.sleep(1)
-                
-    def save_clip(self):
-        """Save current buffer as a clip (while recording is active)"""
-        print(f"DEBUG: save_clip called, saving={self.saving}")
-        try:
-            if self.saving:
-                print("DEBUG: Already saving, returning")
-                return None, "Already saving a clip, please wait"
-                
-            with self.lock:
-                if not self.segments:
-                    print("DEBUG: No segments to save")
-                    return None, "No recorded data to save"
-                
-                # Copy segments to temp files for processing while recording continues
-                segments_to_save = []
-                timestamp = int(time.time())
-                
-                for i, segment_path in enumerate(self.segments):
-                    if Path(segment_path).exists():
-                        # Copy to temp file so recording can continue
-                        temp_copy = self.temp_dir / f"save_{timestamp}_{i}.mp4"
-                        import shutil
-                        shutil.copy2(segment_path, temp_copy)
-                        segments_to_save.append(str(temp_copy))
-                
-                print(f"DEBUG: Copied {len(segments_to_save)} segments for saving")
-            
-            self.saving = True
-            print("DEBUG: Set saving=True")
-            
-            output_file = self.clips_dir / f"clip_{timestamp}.mp4"
-            
-            # Use auto-detected optimal encoding settings
-            segment_count = len(segments_to_save)
-            cmd = [str(self.ffmpeg_path), '-y', '-loglevel', 'error']
-            
-            # Add all input files
-            for segment in segments_to_save:
-                cmd.extend(['-i', str(Path(segment).absolute())])
-            
-            cmd.extend([
-                '-filter_complex', f'concat=n={segment_count}:v=1:a=1[outv][outa]',
-                '-map', '[outv]', '-map', '[outa]',
-                '-c:v', self.encoding_settings['video_codec'],
-                '-preset', self.encoding_settings['preset'],
-                '-crf', '23',
-                '-c:a', 'aac', '-b:a', '128k',
-                str(output_file)
-            ])
-            
-            print(f"DEBUG: Using {self.encoding_settings['name']} (Expected CPU: {self.encoding_settings['cpu_usage']})")
-            result = subprocess.run(cmd, capture_output=True, timeout=60,
-                                   creationflags=subprocess.CREATE_NO_WINDOW | self.encoding_settings['priority'])
-            print(f"DEBUG: FFmpeg result: {result.returncode}")
-            
-            # Clean up temp files
-            for temp_file in segments_to_save:
-                try:
-                    Path(temp_file).unlink()
-                except:
-                    pass
-            
-            if result.returncode == 0 and output_file.exists():
-                print("DEBUG: Save successful")
-                return str(output_file), "Clip saved successfully"
-            else:
-                print(f"DEBUG: Save failed: {result.stderr.decode()}")
-                return None, f"Save failed: {result.stderr.decode()}"
-                
-        except Exception as e:
-            print(f"DEBUG: Exception in save_clip: {e}")
-            import traceback
-            traceback.print_exc()
-            return None, f"Save error: {e}"
-        finally:
-            print("DEBUG: Setting saving=False")
-            self.saving = False
-            
-    def get_buffer_info(self):
-        """Get current buffer status"""
-        with self.lock:
-            return {
-                'segments': len(self.segments),
-                'seconds': len(self.segments) * self.segment_seconds,
-                'recording': self.recording,
-                'saving': self.saving,
-                'monitor': self.monitors[self.selected_monitor]['name'] if self.monitors else 'Unknown',
-                'microphone': self.microphone_device,
-                'system_audio': self.system_audio_device or 'Not available'
-            }
-        
     def get_saved_clips(self):
         """Get list of saved clips"""
-        if not self.clips_dir.exists():
+        try:
+            clips = []
+            for clip_file in self.clips_dir.glob("clip_*.mp4"):
+                if clip_file.is_file():
+                    clips.append(clip_file.name)
+            
+            # Sort by modification time (newest first)
+            clips.sort(reverse=True)
+            return clips
+        except Exception as e:
+            print(f"DEBUG: Error getting saved clips: {e}")
             return []
-        clips = [f.name for f in self.clips_dir.glob("*.mp4")]
-        return sorted(clips, reverse=True)
     
-    def get_monitors(self):
-        """Get list of available monitors"""
-        return self.monitors
+    def detect_system_audio_device(self):
+        """Detect system audio device for GUI"""
+        return self.audio_device
+    
+    def get_buffer_info(self):
+        """Get buffer information for GUI status"""
+        current_duration = 0
+        if self.recording and self.recording_start_time:
+            current_duration = time.time() - self.recording_start_time
+        
+        monitor_name = "Unknown"
+        if 0 <= self.selected_monitor < len(self.monitors):
+            monitor_name = self.monitors[self.selected_monitor]['name']
+        
+        return {
+            'recording': self.recording,
+            'seconds': min(current_duration, self.buffer_seconds),
+            'segments': 1 if self.current_file else 0,
+            'monitor': monitor_name
+        }
+    
+    def force_terminate_current_recording(self):
+        """Legacy method for compatibility - not needed in cyclical system"""
+        print("DEBUG: Force terminate not needed in cyclical system")
+        pass

@@ -1,0 +1,2 @@
+file 'C:\Users\dmark\GameRecorder\temp_segments\segment_1757286860.mp4'
+file 'C:\Users\dmark\GameRecorder\temp_segments\segment_1757286869.mp4'

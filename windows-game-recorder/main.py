@@ -9,12 +9,12 @@ from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QFont
 import keyboard
 import time
-from recorder import WindowsGameRecorder
+from pyav_recorder import PyAVRecorder
 
 class GameRecorderGUI(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.recorder = WindowsGameRecorder()
+        self.recorder = PyAVRecorder()
         self.setup_ui()
         self.setup_timer()
         self.setup_hotkey()
@@ -196,7 +196,7 @@ class GameRecorderGUI(QMainWindow):
     def toggle_recording(self):
         """Start or stop recording"""
         if not self.recorder.recording:
-            if self.recorder.start_recording():
+            if self.recorder.start_recording(clear_buffer=True):  # Clear buffer on manual start
                 self.start_btn.setText("Stop Recording")
                 self.log("Recording started")
             else:
@@ -207,29 +207,37 @@ class GameRecorderGUI(QMainWindow):
             self.log("Recording stopped")
             
     def save_clip(self):
-        """Save current buffer as a clip with auto-cycle"""
+        """Save current buffer as a clip with force-terminate approach"""
         if self.recorder.saving:
             return
             
-        self.log("Saving clip and restarting recording...")
+        self.log("Saving clip with force-terminate...")
         
-        # Run save with auto-cycle in separate thread
+        # Run save with force-terminate in separate thread
         import threading
         def save_and_cycle_thread():
             try:
-                # Step 1: Save the clip WHILE recording is still active
-                output_file, message = self.recorder.save_clip()
-                
-                # Step 2: Stop and restart recording for clean separation
+                # Step 1: Force-terminate current recording to finalize current segment
                 was_recording = self.recorder.recording
                 if was_recording:
-                    self.recorder.stop_recording()
-                    self.log("Recording stopped after save...")
-                    time.sleep(1)  # Brief pause
-                    self.recorder.start_recording()
-                    self.log("Recording restarted")
+                    self.log("Force-terminating current recording...")
+                    self.recorder.force_terminate_current_recording()
+                    
+                    # Wait for recording loop to process terminated segment and add to segments list
+                    self.log("Waiting for segment to be processed...")
+                    time.sleep(2)
                 
-                # Update GUI from main thread
+                # Step 2: Save all available segments (now including the just-terminated one)
+                self.log("Saving finalized segments...")
+                output_file, message = self.recorder.save_clip()
+                
+                # Step 3: Restart recording
+                if was_recording:
+                    self.log("Save complete, restarting recording...")
+                    self.recorder.start_recording(clear_buffer=True)
+                    self.log("Recording restarted successfully")
+                
+                # Step 4: Update GUI from main thread
                 from PySide6.QtCore import QTimer
                 def update_gui():
                     if output_file:
