@@ -1,2 +1,6 @@
-PySide6==6.6.0
-keyboard==0.13.5
+av
+numpy
+mss
+pyaudio
+PyQt5
+pyaudiowpatch

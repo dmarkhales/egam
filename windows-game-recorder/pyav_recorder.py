@@ -8,6 +8,16 @@ import pyaudio
 from collections import deque
 from fractions import Fraction
 
+# Try to import PyAudioWPatch for WASAPI loopback support
+try:
+    import pyaudiowpatch as pyaudio_wpatch
+    WASAPI_AVAILABLE = True
+    print("DEBUG: PyAudioWPatch available - WASAPI loopback enabled")
+except ImportError:
+    pyaudio_wpatch = None
+    WASAPI_AVAILABLE = False
+    print("DEBUG: PyAudioWPatch not available - using standard PyAudio")
+
 class PyAVRecorder:
     def __init__(self):
         self.recording = False
@@ -337,7 +347,15 @@ class PyAVRecorder:
             return
         
         try:
-            p = pyaudio.PyAudio()
+            # Use PyAudioWPatch for WASAPI devices, regular PyAudio for others
+            is_wasapi = self.selected_audio_device.get('is_wasapi', False)
+            
+            if is_wasapi and WASAPI_AVAILABLE:
+                p = pyaudio_wpatch.PyAudio()
+                print("DEBUG: Using PyAudioWPatch for WASAPI loopback")
+            else:
+                p = pyaudio.PyAudio()
+                print("DEBUG: Using standard PyAudio")
             
             # Use the selected audio device
             device_index = self.selected_audio_device['index']
@@ -442,53 +460,58 @@ class PyAVRecorder:
     def get_system_audio_devices(self):
         """Get system audio devices including WASAPI loopback"""
         devices = []
-        try:
-            p = pyaudio.PyAudio()
-            
-            for i in range(p.get_device_count()):
-                info = p.get_device_info_by_index(i)
-                if info['maxInputChannels'] > 0:
-                    name_lower = info['name'].lower()
-                    
-                    # Check if this is a WASAPI loopback device (captures system output)
-                    if 'wasapi' in name_lower and 'loopback' in name_lower:
+        
+        # Try PyAudioWPatch first for proper WASAPI loopback
+        if WASAPI_AVAILABLE:
+            try:
+                p = pyaudio_wpatch.PyAudio()
+                
+                # Get WASAPI loopback devices (system output capture)
+                wasapi_info = p.get_wasapi_device_info()
+                for device in wasapi_info:
+                    if device['isLoopback']:
                         devices.append({
-                            'index': i,
-                            'name': f"{info['name']} (System Output)",
-                            'channels': info['maxInputChannels']
+                            'index': device['index'],
+                            'name': f"{device['name']} (WASAPI Loopback)",
+                            'channels': device['maxInputChannels'],
+                            'is_wasapi': True
                         })
-                    # Also include traditional system audio devices
-                    elif any(keyword in name_lower for keyword in [
-                        'stereo mix', 'what u hear', 'wave out mix', 'speakers',
-                        'virtual output', 'motiv mix', 'sound mapper'
-                    ]):
-                        devices.append({
-                            'index': i,
-                            'name': info['name'],
-                            'channels': info['maxInputChannels']
-                        })
-            
-            # If no WASAPI loopback found, try to find output devices that might have loopback
-            if not any('wasapi' in d['name'].lower() for d in devices):
-                # Look for output devices that might support loopback
+                
+                p.terminate()
+                print(f"DEBUG: Found {len(devices)} WASAPI loopback devices")
+                
+            except Exception as e:
+                print(f"DEBUG: PyAudioWPatch error: {e}")
+        
+        # Fallback to standard PyAudio if no WASAPI devices found
+        if not devices:
+            try:
+                p = pyaudio.PyAudio()
+                
                 for i in range(p.get_device_count()):
                     info = p.get_device_info_by_index(i)
-                    if info['maxOutputChannels'] > 0:  # This is an output device
+                    if info['maxInputChannels'] > 0:
                         name_lower = info['name'].lower()
-                        if any(keyword in name_lower for keyword in ['headphones', 'speakers', 'shure']):
-                            # Try to create a loopback version
+                        
+                        # Look for traditional system audio capture devices
+                        if any(keyword in name_lower for keyword in [
+                            'stereo mix', 'what u hear', 'wave out mix', 'speakers',
+                            'virtual output', 'motiv mix', 'sound mapper', 'wasapi'
+                        ]):
                             devices.append({
                                 'index': i,
-                                'name': f"{info['name']} (Loopback - Experimental)",
-                                'channels': 2,  # Assume stereo
-                                'is_output_loopback': True
+                                'name': info['name'],
+                                'channels': info['maxInputChannels'],
+                                'is_wasapi': False
                             })
-            
-            p.terminate()
-            return devices
-        except Exception as e:
-            print(f"DEBUG: Error getting system audio devices: {e}")
-            return []
+                
+                p.terminate()
+                print(f"DEBUG: Found {len(devices)} standard system audio devices")
+                
+            except Exception as e:
+                print(f"DEBUG: Error getting system audio devices: {e}")
+        
+        return devices
     
     def get_microphone_devices(self):
         """Get microphone input devices"""
