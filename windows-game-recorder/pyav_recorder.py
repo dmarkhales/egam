@@ -317,6 +317,24 @@ class PyAVRecorder:
         finally:
             self.saving = False
     
+    def _auto_cycle_after_save(self):
+        """Auto stop/start cycle in separate thread"""
+        try:
+            print("DEBUG: Auto stop/start cycle after save...")
+            time.sleep(0.1)  # Brief delay to let save complete
+            self.stop_recording()
+            time.sleep(0.5)  # Pause
+            self.start_recording(clear_buffer=True)
+            print("DEBUG: Recording restarted after save")
+        except Exception as e:
+            print(f"DEBUG: Auto-cycle error: {e}")
+            
+        except Exception as e:
+            print(f"DEBUG: PyAV encoding error: {e}")
+            return None, f"Save error: {e}"
+        finally:
+            self.saving = False
+    
     def _capture_frames(self):
         """Capture frames to buffer continuously"""
         with mss.mss() as sct:
@@ -490,11 +508,13 @@ class PyAVRecorder:
             
             print(f"DEBUG: Starting microphone capture from: {device_name}")
             
-            # Use mono for microphone
+            # Use mono for microphone, match system audio sample rate if WASAPI is being used
+            audio_rate = 48000 if WASAPI_AVAILABLE and self.selected_audio_device and self.selected_audio_device.get('is_wasapi', False) else self.audio_rate
+            
             stream = p.open(
                 format=self.audio_format,
                 channels=1,  # Mono for microphone
-                rate=self.audio_rate,
+                rate=audio_rate,  # Match system audio rate
                 input=True,
                 input_device_index=device_index,
                 frames_per_buffer=self.audio_chunk
