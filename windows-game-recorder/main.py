@@ -59,6 +59,13 @@ class GameRecorderGUI(QMainWindow):
         self.monitor_combo = QComboBox()
         self.monitor_combo.currentIndexChanged.connect(self.on_monitor_changed)
         monitor_select_layout.addWidget(self.monitor_combo)
+        
+        # Test video button
+        self.test_video_btn = QPushButton("Test Video")
+        self.test_video_btn.clicked.connect(self.test_video_capture)
+        self.test_video_btn.setMaximumWidth(100)
+        monitor_select_layout.addWidget(self.test_video_btn)
+        
         monitor_layout.addLayout(monitor_select_layout)
         
         layout.addWidget(monitor_group)
@@ -67,23 +74,45 @@ class GameRecorderGUI(QMainWindow):
         audio_group = QGroupBox("Audio Settings")
         audio_layout = QVBoxLayout(audio_group)
         
-        # Microphone
-        mic_layout = QHBoxLayout()
-        self.mic_enabled = QCheckBox("Record Microphone")
-        self.mic_enabled.setChecked(True)
-        mic_layout.addWidget(self.mic_enabled)
-        self.mic_label = QLabel("Microphone (Shure MV7+)")
-        mic_layout.addWidget(self.mic_label)
-        audio_layout.addLayout(mic_layout)
-        
-        # System Audio
+        # System Audio (what you hear)
         system_audio_layout = QHBoxLayout()
         self.system_audio_enabled = QCheckBox("Record System Audio")
         self.system_audio_enabled.setChecked(True)
         system_audio_layout.addWidget(self.system_audio_enabled)
-        self.system_audio_label = QLabel("Detecting...")
-        system_audio_layout.addWidget(self.system_audio_label)
+        
+        # System audio device dropdown (Stereo Mix, What U Hear, etc.)
+        self.system_audio_combo = QComboBox()
+        self.system_audio_combo.setMinimumWidth(250)
+        self.system_audio_combo.currentIndexChanged.connect(self.on_system_audio_changed)
+        system_audio_layout.addWidget(self.system_audio_combo)
+        
+        # Test system audio button
+        self.test_system_audio_btn = QPushButton("Test")
+        self.test_system_audio_btn.clicked.connect(self.test_system_audio)
+        self.test_system_audio_btn.setMaximumWidth(60)
+        system_audio_layout.addWidget(self.test_system_audio_btn)
+        
         audio_layout.addLayout(system_audio_layout)
+        
+        # Microphone Audio (optional)
+        mic_audio_layout = QHBoxLayout()
+        self.mic_audio_enabled = QCheckBox("Record Microphone")
+        self.mic_audio_enabled.setChecked(False)
+        mic_audio_layout.addWidget(self.mic_audio_enabled)
+        
+        # Microphone device dropdown
+        self.mic_audio_combo = QComboBox()
+        self.mic_audio_combo.setMinimumWidth(250)
+        self.mic_audio_combo.currentIndexChanged.connect(self.on_mic_audio_changed)
+        mic_audio_layout.addWidget(self.mic_audio_combo)
+        
+        # Test microphone button
+        self.test_mic_btn = QPushButton("Test")
+        self.test_mic_btn.clicked.connect(self.test_microphone)
+        self.test_mic_btn.setMaximumWidth(60)
+        mic_audio_layout.addWidget(self.test_mic_btn)
+        
+        audio_layout.addLayout(mic_audio_layout)
         
         # System audio help
         help_label = QLabel("Note: System audio requires 'Stereo Mix' or VB-Audio Virtual Cable")
@@ -154,7 +183,8 @@ class GameRecorderGUI(QMainWindow):
         self.refresh_clips()
         
     def load_monitors(self):
-        """Load available monitors into combo box"""
+        """Load available monitors and audio devices into combo boxes"""
+        # Load monitors
         monitors = self.recorder.get_monitors()
         self.monitor_combo.clear()
         
@@ -163,15 +193,42 @@ class GameRecorderGUI(QMainWindow):
         
         self.log(f"Detected {len(monitors)} monitor(s)")
         
-        # Detect system audio
-        system_audio = self.recorder.detect_system_audio_device()
-        if system_audio:
-            self.system_audio_label.setText(system_audio)
-            self.log(f"System audio device: {system_audio}")
+        # Load system audio devices (Stereo Mix, What U Hear, etc.)
+        system_audio_devices = self.recorder.get_system_audio_devices()
+        self.system_audio_combo.clear()
+        
+        if system_audio_devices:
+            for device in system_audio_devices:
+                self.system_audio_combo.addItem(device['name'])
+            self.log(f"Detected {len(system_audio_devices)} system audio device(s)")
         else:
-            self.system_audio_label.setText("Not available - install VB-Audio Virtual Cable")
+            self.system_audio_combo.addItem("No system audio - enable Stereo Mix")
             self.system_audio_enabled.setChecked(False)
-            self.log("No system audio device found")
+            self.log("No system audio devices found - enable Stereo Mix in Windows")
+        
+        # Load microphone devices
+        mic_devices = self.recorder.get_microphone_devices()
+        self.mic_audio_combo.clear()
+        
+        if mic_devices:
+            for device in mic_devices:
+                self.mic_audio_combo.addItem(device['name'])
+            self.log(f"Detected {len(mic_devices)} microphone device(s)")
+        else:
+            self.mic_audio_combo.addItem("No microphones found")
+            self.log("No microphone devices found")
+        
+    def on_system_audio_changed(self, index):
+        """Handle system audio device selection change"""
+        if self.recorder.set_system_audio_device(index):
+            device_name = self.system_audio_combo.currentText()
+            self.log(f"Selected system audio device: {device_name}")
+    
+    def on_mic_audio_changed(self, index):
+        """Handle microphone device selection change"""
+        if self.recorder.set_microphone_device(index):
+            device_name = self.mic_audio_combo.currentText()
+            self.log(f"Selected microphone device: {device_name}")
         
     def on_monitor_changed(self, index):
         """Handle monitor selection change"""
@@ -279,7 +336,7 @@ class GameRecorderGUI(QMainWindow):
         
         # Update audio status
         audio_parts = []
-        if self.mic_enabled.isChecked():
+        if self.mic_audio_enabled.isChecked():
             audio_parts.append("Microphone")
         if self.system_audio_enabled.isChecked() and info.get('system_audio') != 'Not available':
             audio_parts.append("System Audio")
@@ -305,6 +362,73 @@ class GameRecorderGUI(QMainWindow):
         """Add message to log"""
         self.log_text.append(f"[{time.strftime('%H:%M:%S')}] {message}")
         
+    def test_video_capture(self):
+        """Test video capture from selected monitor"""
+        try:
+            self.test_video_btn.setText("Testing...")
+            self.test_video_btn.setEnabled(False)
+            
+            # Test capture for 2 seconds
+            result = self.recorder.test_video_capture()
+            
+            if result:
+                self.log("✅ Video capture test successful")
+                QMessageBox.information(self, "Video Test", "Video capture is working correctly!")
+            else:
+                self.log("❌ Video capture test failed")
+                QMessageBox.warning(self, "Video Test", "Video capture test failed. Check monitor selection.")
+                
+        except Exception as e:
+            self.log(f"❌ Video test error: {e}")
+            QMessageBox.critical(self, "Video Test", f"Video test error: {e}")
+        finally:
+            self.test_video_btn.setText("Test Video")
+            self.test_video_btn.setEnabled(True)
+    
+    def test_system_audio(self):
+        """Test system audio capture"""
+        try:
+            self.test_system_audio_btn.setText("Testing...")
+            self.test_system_audio_btn.setEnabled(False)
+            
+            result = self.recorder.test_system_audio()
+            
+            if result:
+                self.log("✅ System audio test successful")
+                QMessageBox.information(self, "System Audio Test", "System audio capture is working! Play some audio to verify.")
+            else:
+                self.log("❌ System audio test failed")
+                QMessageBox.warning(self, "System Audio Test", "System audio test failed. Enable 'Stereo Mix' in Windows sound settings.")
+                
+        except Exception as e:
+            self.log(f"❌ System audio test error: {e}")
+            QMessageBox.critical(self, "System Audio Test", f"System audio test error: {e}")
+        finally:
+            self.test_system_audio_btn.setText("Test")
+            self.test_system_audio_btn.setEnabled(True)
+    
+    def test_microphone(self):
+        """Test microphone capture"""
+        try:
+            self.test_mic_btn.setText("Testing...")
+            self.test_mic_btn.setEnabled(False)
+            
+            result = self.recorder.test_microphone()
+            
+            if result:
+                self.log("✅ Microphone test successful")
+                QMessageBox.information(self, "Microphone Test", "Microphone capture is working! Speak to verify.")
+            else:
+                self.log("❌ Microphone test failed")
+                QMessageBox.warning(self, "Microphone Test", "Microphone test failed. Check device selection and permissions.")
+                
+        except Exception as e:
+            self.log(f"❌ Microphone test error: {e}")
+            QMessageBox.critical(self, "Microphone Test", f"Microphone test error: {e}")
+        finally:
+            self.test_mic_btn.setText("Test")
+            self.test_mic_btn.setEnabled(True)
+
     def closeEvent(self, event):
         """Handle application close"""
         self.recorder.stop_recording()

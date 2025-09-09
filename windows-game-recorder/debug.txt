@@ -1,0 +1,65 @@
+C:\Users\dmark\GameRecorder>C:\Users\dmark\AppData\Local\Programs\Python\Python313\python.exe main.py
+DEBUG: Available audio devices:
+  0: Microsoft Sound Mapper - Input (inputs: 2)
+  1: MOTIV Mix Virtual Output (Shure (inputs: 2)
+  2: Microphone (Shure MV7+) (inputs: 1)
+  8: Primary Sound Capture Driver (inputs: 2)
+  9: MOTIV Mix Virtual Output (Shure Virtual Audio) (inputs: 2)
+  10: Microphone (Shure MV7+) (inputs: 1)
+  20: MOTIV Mix Virtual Output (Shure Virtual Audio) (inputs: 2)
+  21: Microphone (Shure MV7+) (inputs: 1)
+  24: Krisp Microphone (Krisp Microphone) (inputs: 1)
+  25: Input () (inputs: 2)
+  28: Microphone (Shure MV7+) (inputs: 1)
+DEBUG: No system audio device found - you may need to enable 'Stereo Mix' in Windows sound settings
+PyAV recorder initialized - Enterprise ready with frame buffering!
+DEBUG: Audio thread started for Microsoft Sound Mapper - Input
+DEBUG: PyAV frame capture started
+DEBUG: Capturing frames at high-res 3200x1332 (scaled from 3840x1600)
+DEBUG: Starting audio capture from: Microsoft Sound Mapper - Input
+DEBUG: Audio capture stream opened successfully
+DEBUG: Audio level: 1999.69091796875
+DEBUG: Audio level: 360.17431640625
+DEBUG: Audio level: 332.57666015625
+DEBUG: Audio level: 141.962890625
+DEBUG: Audio level: 5.8974609375
+DEBUG: Force terminate not needed in PyAV buffer system
+DEBUG: Encoding 89 frames + 589 audio samples at 6.5fps (13.6s) resolution 3200x1332 to MP4...
+DEBUG: Stopping PyAV frame capture...
+DEBUG: Audio capture stopped
+DEBUG: PyAV frame capture stopped
+DEBUG: PyAV encoding successful, file size: 2071008 bytes, duration: 13.6s, fps: 7, resolution: 3200x1332 + audio
+DEBUG: Audio thread started for Microsoft Sound Mapper - Input
+DEBUG: PyAV frame capture started
+DEBUG: Capturing frames at high-res 3200x1332 (scaled from 3840x1600)
+DEBUG: Starting audio capture from: Microsoft Sound Mapper - Input
+DEBUG: Audio capture stream opened successfully
+DEBUG: Audio level: 7.51611328125
+DEBUG: Audio level: 17.03466796875
+DEBUG: Audio level: 5.041015625
+DEBUG: Audio level: 6.013671875
+DEBUG: Audio level: 6.1494140625
+DEBUG: Audio level: 6.3798828125
+DEBUG: Audio level: 3.73779296875
+DEBUG: Audio level: 4.51513671875
+DEBUG: Audio level: 6.4033203125
+DEBUG: Audio level: 4.5537109375
+DEBUG: Audio level: 7.35888671875
+DEBUG: Audio level: 7.73193359375
+DEBUG: Audio level: 5.4189453125
+DEBUG: Audio level: 4.1728515625
+DEBUG: Audio level: 4.275390625
+DEBUG: Force terminate not needed in PyAV buffer system
+DEBUG: Audio level: 6.046875
+DEBUG: Encoding 245 frames + 1678 audio samples at 6.3fps (38.9s) resolution 3200x1332 to MP4...
+DEBUG: Stopping PyAV frame capture...
+DEBUG: Audio capture stopped
+DEBUG: PyAV frame capture stopped
+DEBUG: Audio thread started for Headphones (Shure MV7+) (Loopback - Experimental)
+DEBUG: PyAV frame capture started
+DEBUG: Capturing frames at high-res 3200x1332 (scaled from 3840x1600)
+DEBUG: Starting audio capture from: Headphones (Shure MV7+) (Loopback - Experimental)
+DEBUG: Audio setup error: [Errno -9998] Invalid number of channels
+DEBUG: PyAV encoding successful, file size: 6700697 bytes, duration: 38.9s, fps: 6, resolution: 3200x1332 + audio
+DEBUG: Stopping PyAV frame capture...
+DEBUG: PyAV frame capture stopped

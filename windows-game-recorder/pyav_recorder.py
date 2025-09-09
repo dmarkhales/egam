@@ -39,6 +39,12 @@ class PyAVRecorder:
         # Monitor detection
         self.monitors = self._get_monitors()
         self.audio_device = self._detect_audio_device()
+        self.selected_audio_device = None
+        self.selected_mic_device = None
+        
+        # Audio enable flags (will be set by GUI)
+        self.system_audio_enabled = True
+        self.mic_audio_enabled = False
         
         print("PyAV recorder initialized - Enterprise ready with frame buffering!")
     
@@ -62,14 +68,23 @@ class PyAVRecorder:
         """Detect system audio device"""
         try:
             p = pyaudio.PyAudio()
+            print("DEBUG: Available audio devices:")
+            
             for i in range(p.get_device_count()):
                 info = p.get_device_info_by_index(i)
-                if info['maxInputChannels'] > 0 and 'Stereo Mix' in info['name']:
-                    p.terminate()
-                    return info['name']
+                if info['maxInputChannels'] > 0:
+                    print(f"  {i}: {info['name']} (inputs: {info['maxInputChannels']})")
+                    
+                    # Look for system audio devices
+                    if any(keyword in info['name'].lower() for keyword in ['stereo mix', 'what u hear', 'wave out mix', 'speakers']):
+                        p.terminate()
+                        return info['name']
+            
             p.terminate()
+            print("DEBUG: No system audio device found - you may need to enable 'Stereo Mix' in Windows sound settings")
             return None
-        except:
+        except Exception as e:
+            print(f"DEBUG: Audio detection error: {e}")
             return None
     
     def detect_system_audio_device(self):
@@ -92,10 +107,13 @@ class PyAVRecorder:
             self.record_thread = threading.Thread(target=self._capture_frames, daemon=True)
             self.record_thread.start()
             
-            # Start audio capture if available
-            if self.audio_device:
+            # Start audio capture if device is selected
+            if self.selected_audio_device:
                 self.audio_thread = threading.Thread(target=self._capture_audio, daemon=True)
                 self.audio_thread.start()
+                print(f"DEBUG: Audio thread started for {self.selected_audio_device['name']}")
+            else:
+                print("DEBUG: No audio device selected - recording video only")
             
             print("DEBUG: PyAV frame capture started")
             return True
@@ -121,7 +139,7 @@ class PyAVRecorder:
         print("DEBUG: PyAV frame capture stopped")
     
     def save_clip(self):
-        """Encode buffered frames to MP4 instantly"""
+        """Encode buffered frames and audio to MP4 instantly"""
         if self.saving or not self.frame_buffer:
             return None, "Not ready to save"
         
@@ -130,6 +148,7 @@ class PyAVRecorder:
             
             # Get current buffer state
             frames_to_save = list(self.frame_buffer)
+            audio_to_save = list(self.audio_buffer) if self.audio_buffer else []
             
             # Calculate actual FPS from timestamps
             if len(frames_to_save) > 1:
@@ -147,7 +166,7 @@ class PyAVRecorder:
             width = frames_to_save[0]['width']
             height = frames_to_save[0]['height']
             
-            print(f"DEBUG: Encoding {len(frames_to_save)} frames at {actual_fps:.1f}fps ({duration:.1f}s) resolution {width}x{height} to MP4...")
+            print(f"DEBUG: Encoding {len(frames_to_save)} frames + {len(audio_to_save)} audio samples at {actual_fps:.1f}fps ({duration:.1f}s) resolution {width}x{height} to MP4...")
             
             # Create output file
             timestamp = int(time.time())
@@ -170,6 +189,14 @@ class PyAVRecorder:
                     'profile': 'high'        # High profile for better compression
                 }
                 
+                # Add audio stream if we have audio data
+                audio_stream = None
+                if audio_to_save and (self.system_audio_enabled or self.mic_audio_enabled):
+                    audio_stream = container.add_stream('aac', rate=self.audio_rate)
+                    audio_stream.bit_rate = 128000
+                    # Always use mono layout to avoid shape issues
+                    audio_stream.layout = 'mono'
+                
                 # Encode all buffered frames
                 for i, frame_data in enumerate(frames_to_save):
                     frame = av.VideoFrame.from_ndarray(frame_data['data'], format='rgb24')
@@ -179,12 +206,47 @@ class PyAVRecorder:
                     for packet in video_stream.encode(frame):
                         container.mux(packet)
                 
-                # Flush encoder
+                # Encode audio if available
+                if audio_stream and audio_to_save:
+                    # Convert audio buffer to frames
+                    audio_samples_per_frame = self.audio_chunk
+                    for i, audio_data in enumerate(audio_to_save):
+                        try:
+                            # Convert bytes to numpy array
+                            audio_array = np.frombuffer(audio_data['data'], dtype=np.int16)
+                            
+                            # Convert stereo to mono by taking left channel only
+                            if self.audio_channels == 2 and len(audio_array) >= 2:
+                                audio_array = audio_array[::2]  # Take every other sample (left channel)
+                            
+                            # Make array contiguous and reshape for mono
+                            audio_array = np.ascontiguousarray(audio_array).reshape(1, -1)
+                            
+                            # Create audio frame
+                            audio_frame = av.AudioFrame.from_ndarray(
+                                audio_array, 
+                                format='s16', 
+                                layout='mono'  # Always use mono to avoid shape issues
+                            )
+                            audio_frame.sample_rate = self.audio_rate
+                            audio_frame.pts = i * audio_samples_per_frame
+                            
+                            for packet in audio_stream.encode(audio_frame):
+                                container.mux(packet)
+                        except Exception as e:
+                            print(f"DEBUG: Audio encoding error for frame {i}: {e}")
+                
+                # Flush encoders
                 for packet in video_stream.encode():
                     container.mux(packet)
+                
+                if audio_stream:
+                    for packet in audio_stream.encode():
+                        container.mux(packet)
             
             file_size = output_file.stat().st_size
-            print(f"DEBUG: PyAV encoding successful, file size: {file_size} bytes, duration: {duration:.1f}s, fps: {actual_fps_int}, resolution: {width}x{height}")
+            audio_info = f" + audio" if audio_to_save else " (no audio)"
+            print(f"DEBUG: PyAV encoding successful, file size: {file_size} bytes, duration: {duration:.1f}s, fps: {actual_fps_int}, resolution: {width}x{height}{audio_info}")
             
             return str(output_file), "Clip saved successfully"
             
@@ -269,10 +331,61 @@ class PyAVRecorder:
                     time.sleep(0.1)
     
     def _capture_audio(self):
-        """Capture audio to buffer (placeholder for now)"""
-        # Audio capture implementation would go here
-        # For now, just a placeholder since we're focusing on video
-        pass
+        """Capture system audio to buffer"""
+        if not self.selected_audio_device:
+            print("DEBUG: No audio device selected for capture")
+            return
+        
+        try:
+            p = pyaudio.PyAudio()
+            
+            # Use the selected audio device
+            device_index = self.selected_audio_device['index']
+            device_name = self.selected_audio_device['name']
+            
+            print(f"DEBUG: Starting audio capture from: {device_name}")
+            
+            # Start audio stream
+            stream = p.open(
+                format=self.audio_format,
+                channels=self.audio_channels,
+                rate=self.audio_rate,
+                input=True,
+                input_device_index=device_index,
+                frames_per_buffer=self.audio_chunk
+            )
+            
+            print("DEBUG: Audio capture stream opened successfully")
+            
+            while self.recording:
+                try:
+                    if not self.saving:
+                        data = stream.read(self.audio_chunk, exception_on_overflow=False)
+                        
+                        # Add to audio buffer with timestamp
+                        audio_data = {
+                            'data': data,
+                            'timestamp': time.time()
+                        }
+                        self.audio_buffer.append(audio_data)
+                        
+                        # Debug: Show audio level occasionally
+                        if len(self.audio_buffer) % 100 == 0:  # Every ~2 seconds
+                            audio_array = np.frombuffer(data, dtype=np.int16)
+                            level = np.abs(audio_array).mean()
+                            print(f"DEBUG: Audio level: {level}")
+                
+                except Exception as e:
+                    print(f"DEBUG: Audio capture error: {e}")
+                    time.sleep(0.1)
+            
+            stream.stop_stream()
+            stream.close()
+            p.terminate()
+            print("DEBUG: Audio capture stopped")
+            
+        except Exception as e:
+            print(f"DEBUG: Audio setup error: {e}")
     
     # GUI compatibility methods
     def get_monitors(self):
@@ -305,6 +418,204 @@ class PyAVRecorder:
             'monitor': monitor_name
         }
     
+    def get_audio_devices(self):
+        """Get list of available audio input devices"""
+        devices = []
+        try:
+            p = pyaudio.PyAudio()
+            
+            for i in range(p.get_device_count()):
+                info = p.get_device_info_by_index(i)
+                if info['maxInputChannels'] > 0:
+                    devices.append({
+                        'index': i,
+                        'name': info['name'],
+                        'channels': info['maxInputChannels']
+                    })
+            
+            p.terminate()
+            return devices
+        except Exception as e:
+            print(f"DEBUG: Error getting audio devices: {e}")
+            return []
+    
+    def get_system_audio_devices(self):
+        """Get system audio devices including WASAPI loopback"""
+        devices = []
+        try:
+            p = pyaudio.PyAudio()
+            
+            for i in range(p.get_device_count()):
+                info = p.get_device_info_by_index(i)
+                if info['maxInputChannels'] > 0:
+                    name_lower = info['name'].lower()
+                    
+                    # Check if this is a WASAPI loopback device (captures system output)
+                    if 'wasapi' in name_lower and 'loopback' in name_lower:
+                        devices.append({
+                            'index': i,
+                            'name': f"{info['name']} (System Output)",
+                            'channels': info['maxInputChannels']
+                        })
+                    # Also include traditional system audio devices
+                    elif any(keyword in name_lower for keyword in [
+                        'stereo mix', 'what u hear', 'wave out mix', 'speakers',
+                        'virtual output', 'motiv mix', 'sound mapper'
+                    ]):
+                        devices.append({
+                            'index': i,
+                            'name': info['name'],
+                            'channels': info['maxInputChannels']
+                        })
+            
+            # If no WASAPI loopback found, try to find output devices that might have loopback
+            if not any('wasapi' in d['name'].lower() for d in devices):
+                # Look for output devices that might support loopback
+                for i in range(p.get_device_count()):
+                    info = p.get_device_info_by_index(i)
+                    if info['maxOutputChannels'] > 0:  # This is an output device
+                        name_lower = info['name'].lower()
+                        if any(keyword in name_lower for keyword in ['headphones', 'speakers', 'shure']):
+                            # Try to create a loopback version
+                            devices.append({
+                                'index': i,
+                                'name': f"{info['name']} (Loopback - Experimental)",
+                                'channels': 2,  # Assume stereo
+                                'is_output_loopback': True
+                            })
+            
+            p.terminate()
+            return devices
+        except Exception as e:
+            print(f"DEBUG: Error getting system audio devices: {e}")
+            return []
+    
+    def get_microphone_devices(self):
+        """Get microphone input devices"""
+        devices = []
+        try:
+            p = pyaudio.PyAudio()
+            
+            for i in range(p.get_device_count()):
+                info = p.get_device_info_by_index(i)
+                if info['maxInputChannels'] > 0:
+                    # Exclude system audio devices
+                    name_lower = info['name'].lower()
+                    if not any(keyword in name_lower for keyword in ['stereo mix', 'what u hear', 'wave out mix', 'speakers', 'loopback']):
+                        devices.append({
+                            'index': i,
+                            'name': info['name'],
+                            'channels': info['maxInputChannels']
+                        })
+            
+            p.terminate()
+            return devices
+        except Exception as e:
+            print(f"DEBUG: Error getting microphone devices: {e}")
+            return []
+    
+    def set_system_audio_device(self, device_index):
+        """Set the system audio device to use"""
+        devices = self.get_system_audio_devices()
+        if 0 <= device_index < len(devices):
+            self.selected_audio_device = devices[device_index]
+            self.audio_device = devices[device_index]['name']
+            return True
+        return False
+    
+    def set_microphone_device(self, device_index):
+        """Set the microphone device to use"""
+        devices = self.get_microphone_devices()
+        if 0 <= device_index < len(devices):
+            self.selected_mic_device = devices[device_index]
+            return True
+        return False
+
+    def test_video_capture(self):
+        """Test video capture for 2 seconds"""
+        try:
+            import mss
+            with mss.mss() as sct:
+                monitor = sct.monitors[self.selected_monitor + 1]
+                
+                # Capture a few frames
+                for i in range(5):
+                    screenshot = sct.grab(monitor)
+                    frame_array = np.array(screenshot)
+                    time.sleep(0.2)
+                
+                print("DEBUG: Video capture test successful")
+                return True
+        except Exception as e:
+            print(f"DEBUG: Video capture test failed: {e}")
+            return False
+    
+    def test_system_audio(self):
+        """Test system audio capture for 2 seconds"""
+        try:
+            if not self.selected_audio_device:
+                print("DEBUG: No system audio device selected")
+                return False
+            
+            p = pyaudio.PyAudio()
+            
+            stream = p.open(
+                format=self.audio_format,
+                channels=self.audio_channels,
+                rate=self.audio_rate,
+                input=True,
+                input_device_index=self.selected_audio_device['index'],
+                frames_per_buffer=self.audio_chunk
+            )
+            
+            # Capture for 2 seconds
+            for i in range(int(self.audio_rate / self.audio_chunk * 2)):
+                data = stream.read(self.audio_chunk, exception_on_overflow=False)
+            
+            stream.stop_stream()
+            stream.close()
+            p.terminate()
+            
+            print("DEBUG: System audio test successful")
+            return True
+            
+        except Exception as e:
+            print(f"DEBUG: System audio test failed: {e}")
+            return False
+    
+    def test_microphone(self):
+        """Test microphone capture for 2 seconds"""
+        try:
+            if not self.selected_mic_device:
+                print("DEBUG: No microphone device selected")
+                return False
+            
+            p = pyaudio.PyAudio()
+            
+            stream = p.open(
+                format=self.audio_format,
+                channels=self.audio_channels,
+                rate=self.audio_rate,
+                input=True,
+                input_device_index=self.selected_mic_device['index'],
+                frames_per_buffer=self.audio_chunk
+            )
+            
+            # Capture for 2 seconds
+            for i in range(int(self.audio_rate / self.audio_chunk * 2)):
+                data = stream.read(self.audio_chunk, exception_on_overflow=False)
+            
+            stream.stop_stream()
+            stream.close()
+            p.terminate()
+            
+            print("DEBUG: Microphone test successful")
+            return True
+            
+        except Exception as e:
+            print(f"DEBUG: Microphone test failed: {e}")
+            return False
+
     def get_saved_clips(self):
         clips = []
         for clip_file in self.clips_dir.glob("clip_*.mp4"):
